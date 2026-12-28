@@ -261,10 +261,17 @@ impl DspEngine {
         };
         let air = acoustics::air_absorption_cutoff_hz(dist, p(Param::MuffleDistance));
         let cutoff = acoustics::combined_cutoff_hz(air, wall_hz, shot.underwater);
-        let delay = acoustics::delay_samples_at(dist, p(Param::SpeedOfSound), 48_000);
+        // The player's own shot is centred and immediate, wherever the camera sits.
+        let delay = if shot.mine {
+            0
+        } else {
+            acoustics::delay_samples_at(dist, p(Param::SpeedOfSound), 48_000)
+        };
         // Half the sphere looks at the ground, so a flat open field scores 0.5.
         let sky = (2.0 * env.openness).min(1.0);
-        let (lateral, behind) = listener.bearing(shot.shooter);
+        let (lateral, behind) =
+            if shot.mine { (0.0, 0.0) } else { listener.bearing(shot.shooter) };
+        let head = if shot.mine { Hrtf::new(0.0, 0.0, 0.0) } else { listener.head(shot.shooter) };
 
         let variant =
             self.round_robin.wrapping_add(self.rng.next() % 2) as usize % pack.shots.len();
@@ -277,7 +284,7 @@ impl DspEngine {
         let voice_scale = if shot.suppressed { p(Param::SuppressedVolume) } else { 1.0 };
         let level = gain * wall_gain * voice_scale;
         direct.iter_mut().for_each(|x| *x *= level);
-        self.push(delay, listener.head(shot.shooter).render(&direct), BLAST);
+        self.push(delay, head.render(&direct), BLAST);
 
         self.reflect(cfg, shot, listener, env, &direct, dist, delay);
 
@@ -375,7 +382,9 @@ impl DspEngine {
             lowpass(&mut x, cutoff);
             let wet = scatter(&x, 1, 6, 99);
             let at = delay.saturating_add(acoustics::delay_samples_at(extra, speed, 48_000));
-            self.push(at, listener.head(shot.shooter).render(&wet), ECHO);
+            let head =
+                if shot.mine { Hrtf::new(0.0, 0.0, 0.0) } else { listener.head(shot.shooter) };
+            self.push(at, head.render(&wet), ECHO);
         }
     }
 

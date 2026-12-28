@@ -200,6 +200,29 @@ fn binaural_cues_follow_the_shooter() {
 }
 
 #[test]
+fn own_shots_stay_centred_over_the_shoulder() {
+    let mut cfg = BgsConfig::default();
+    // Direct sound only.
+    for key in ["echo", "ground_echo", "reverb", "tail", "distant"] {
+        assert!(cfg.apply(key, "0.0"), "{key}");
+    }
+    // Over the right shoulder: the camera is right of and behind the shooter.
+    let listener = Listener { pos: Vec3::new(0.75, -1.6, 1.5), yaw_rad: 0.0 };
+    let levels = |mine: bool| {
+        let shot = ShotEvent { mine, ..shot_at(Vec3::new(0.0, 0.0, 1.0)) };
+        let mut engine = DspEngine::default();
+        let pack = bank().pack("pistol_A").unwrap();
+        engine.trigger_shot(pack, &cfg, &shot, &listener, &outdoor());
+        let out = render(&mut engine, 1.0);
+        [0, 1].map(|c| out.iter().map(|f| f64::from(f[c] * f[c])).sum::<f64>())
+    };
+    let [left, right] = levels(true);
+    assert!(left > 0.0 && (left - right).abs() < 0.01 * left.max(right), "{left} {right}");
+    let [left, right] = levels(false);
+    assert!(left > 1.5 * right, "{left} {right}");
+}
+
+#[test]
 fn walls_muffle_and_rooms_reverberate() {
     let cfg = BgsConfig::default();
     let shot = shot_at(Vec3::new(0.0, 20.0, 0.0));

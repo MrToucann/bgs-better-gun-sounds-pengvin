@@ -12,7 +12,7 @@ Native Linux (`.so`, PengVIn ABI v1.2+ — works on Stable & Nightly) clean-room
 - **Linux / PengVIn Improvements:** Physically modeled inverse-distance rolloff, air-absorption LPF, sample-accurate `dist / 343 m/s` propagation delay, NPC gunshots, supersonic bullet cracks & subsonic air whooshes, swappable `sounds/<pack>/` packs in PengVIn Settings, `End` A/B live toggle, and `overrides.ini`.
 
 ## Installation
-1. Download `bgs-better-gun-sounds-pengvin-v1.0.2.zip` from [Releases](../../releases) and extract `bgs-better-gun-sounds/` into `~/.local/share/PengVIn/mods/`.
+1. Download `bgs-better-gun-sounds-pengvin-v1.0.3.zip` from [Releases](../../releases) and extract `bgs-better-gun-sounds/` into `~/.local/share/PengVIn/mods/`.
 2. Download the original Windows **BGS - Better Gun Sounds** pack from [gta6-mods.fr/en/bgs-better-gun-sounds](https://gta6-mods.fr/en/bgs-better-gun-sounds/) and copy its 67 `.wav` files + `levels.txt` into:
    ```text
    ~/.local/share/PengVIn/mods/bgs-better-gun-sounds/sounds/default/

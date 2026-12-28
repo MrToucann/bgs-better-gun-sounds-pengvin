@@ -1,0 +1,1485 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
+use crate::Core;
+use crate::acoustics::*;
+use crate::assets::{AssetBank, PACKS};
+use crate::config::{BgsConfig, Param};
+use crate::hooks::*;
+use crate::settings::{self, Values};
+use crate::dsp::space::{Hrtf, IrKey, echo_cutoff_hz, velvet};
+use crate::dsp::*;
+use crate::weapons::{self, WEAPONS, WeaponClass};
+use crate::world::*;
+
+const SOUNDS: &str = "/var/mnt/980nvme/GTA_Linux/incoming-win/bgs-better-gun-sounds/plugins/BGS - Better Gun Sounds/sounds";
+const PISTOL: u32 = 0x362C_337E;
+
+fn bank() -> &'static AssetBank {
+    static BANK: OnceLock<AssetBank> = OnceLock::new();
+    BANK.get_or_init(|| AssetBank::load(Path::new(SOUNDS), "default").expect("real sound pack"))
+}
+
+fn outdoor() -> EnvironmentProfile {
+    solve(&RayScene::default(), 0)
+}
+
+fn solve(scene: &RayScene, interior: i32) -> EnvironmentProfile {
+    EnvironmentProfile::solve(scene, Vec3::default(), interior)
+}
+
+/// An axis-aligned surface: axis, position, top height, material.
+type Surface = (usize, f32, f32, u8);
+
+/// Casts a Fibonacci sphere from the origin against infinite planes.
+fn scene(n: u32, surfaces: &[Surface]) -> RayScene {
+    let rays = (0..n)
+        .map(|i| {
+            let dir = fibonacci_dir(i, n);
+            let d = [dir.x, dir.y, dir.z];
+            let hit = surfaces
+                .iter()
+                .filter_map(|&(axis, at, top, material)| {
+                    let t = at / d[axis];
+                    let point = dir.scale(t);
+                    let mut normal = [0.0; 3];
+                    normal[axis] = -at.signum();
+                    (t > 0.0 && t <= MAX_RAY_M && point.z <= top).then_some((
+                        t,
+                        RayHit { point, normal: Vec3::new(normal[0], normal[1], normal[2]), material },
+                    ))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, hit)| hit);
+            Ray { dir, hit }
+        })
+        .collect();
+    RayScene { rays, ..RayScene::default() }
+}
+
+fn room(half: f32) -> RayScene {
+    const TOP: f32 = 1e3;
+    scene(64, &[
+        (0, half, TOP, 0), (0, -half, TOP, 0),
+        (1, half, TOP, 0), (1, -half, TOP, 0),
+        (2, 2.0, TOP, 0), (2, -1.5, TOP, 0),
+    ])
+}
+
+fn street() -> RayScene {
+    scene(64, &[(2, -1.5, 0.0, 6)])
+}
+
+fn alley() -> RayScene {
+    scene(64, &[(0, 3.0, 12.0, 1), (0, -3.0, 12.0, 1), (2, -1.5, 0.0, 6)])
+}
+
+fn shot_at(pos: Vec3) -> ShotEvent {
+    ShotEvent { weapon_hash: PISTOL, shooter: pos, ..ShotEvent::default() }
+}
+
+fn render(engine: &mut DspEngine, seconds: f32) -> Vec<[f32; 2]> {
+    let mut out = vec![0.0; (seconds * 48_000.0) as usize * 2];
+    // Odd block size exercises events that straddle blocks.
+    out.chunks_mut(2 * 733).for_each(|c| engine.render(c));
+    out.as_chunks::<2>().0.to_vec()
+}
+
+fn render_shot(cfg: &BgsConfig, shot: ShotEvent, env: &EnvironmentProfile) -> Vec<[f32; 2]> {
+    let mut engine = DspEngine::default();
+    let pack = bank().pack("pistol_A").unwrap();
+    engine.trigger_shot(pack, cfg, &shot, &Listener::default(), env);
+    render(&mut engine, 4.0)
+}
+
+fn energy(frames: &[[f32; 2]]) -> f64 {
+    frames.iter().flatten().map(|&x| f64::from(x * x)).sum()
+}
+
+fn brightness(frames: &[[f32; 2]]) -> f64 {
+    let mut lp = OnePole::new(2_000.0);
+    let (mut low, mut high) = (0.0, 0.0);
+    for f in frames {
+        let x = f[0] + f[1];
+        let l = lp.low(x);
+        low += f64::from(l * l);
+        high += f64::from((x - l) * (x - l));
+    }
+    high / low
+}
+
+fn onset(frames: &[[f32; 2]], channel: usize) -> usize {
+    frames.iter().position(|f| f[channel].abs() > 1e-5).expect("silent")
+}
+
+#[test]
+fn real_packs_load() {
+    let bank = bank();
+    assert_eq!(bank.len(), 14);
+    let mut own_tails = 0;
+    for key in PACKS {
+        let pack = bank.pack(key).unwrap();
+        assert!(pack.shots.iter().all(|s| s.len() == 4_320), "{key}");
+        // 2345 ms at 48 kHz, pitch-scaled for fallbacks.
+        assert!((107_000..=119_000).contains(&pack.tail.len()), "{key}");
+        let peak = pack.tail.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs()));
+        assert!(peak > 0.002 && peak <= 1.0, "{key} tail peak {peak}");
+        own_tails += usize::from(!pack.tail_is_fallback);
+    }
+    assert_eq!(own_tails, 11);
+    for key in ["smg_B", "shotgun_C", "lmg_B"] {
+        assert!(bank.pack(key).unwrap().tail_is_fallback);
+    }
+}
+
+#[test]
+fn distance_reduces_level_and_treble() {
+    let cfg = BgsConfig::default();
+    let results: Vec<(f64, f64)> = [5.0, 30.0, 100.0, 300.0, 500.0]
+        .map(|d| {
+            let out = render_shot(&cfg, shot_at(Vec3::new(0.0, d, 0.0)), &outdoor());
+            (10.0 * energy(&out).log10(), brightness(&out))
+        })
+        .to_vec();
+    for pair in results.windows(2) {
+        assert!(pair[1].0 < pair[0].0, "level {results:?}");
+    }
+    // Volume precedes the clipper, so even the 5 m shot keeps its treble.
+    assert!(results.windows(2).all(|p| p[1].1 < p[0].1), "brightness {results:?}");
+    assert!(results[0].0 - results[3].0 >= 18.0, "{results:?}");
+    assert!(air_absorption_cutoff_hz(5.0, 1.0) > 18_000.0);
+    assert!(air_absorption_cutoff_hz(600.0, 1.0) < 750.0);
+}
+
+#[test]
+fn sound_travels_at_343_mps() {
+    let cfg = BgsConfig::default();
+    assert_eq!(delay_samples(171.5), 24_000);
+    let out = render_shot(&cfg, shot_at(Vec3::new(0.0, 171.5, 0.0)), &outdoor());
+    assert!(onset(&out, 0).abs_diff(24_000) <= 50);
+
+    let mut engine = DspEngine::default();
+    let listener = Listener::default();
+    let pack = bank().pack("rifle_A").unwrap();
+    engine.trigger_shot(pack, &cfg, &shot_at(Vec3::new(0.0, 200.0, 0.0)), &listener, &outdoor());
+    let bullet = BulletEvent {
+        closest_point: Vec3::new(10.0, 0.0, 0.0),
+        travel_m: 100.0,
+        speed_mps: 900.0,
+    };
+    engine.trigger_bullet(&cfg, &bullet, &listener);
+    let out = render(&mut engine, 1.5);
+    let blast = delay_samples(200.0);
+    let peak = |range: std::ops::Range<usize>| {
+        let level = |i: usize| out[i][0].abs().max(out[i][1].abs());
+        range.max_by(|&a, &b| level(a).total_cmp(&level(b))).unwrap()
+    };
+    let crack = peak(0..blast);
+    let muzzle = peak(blast..out.len());
+    assert!(muzzle - crack > 19_200, "crack {crack} muzzle {muzzle}");
+}
+
+#[test]
+fn binaural_cues_follow_the_shooter() {
+    let cfg = BgsConfig::default();
+    for (x, near, far) in [(-20.0, 0, 1), (20.0, 1, 0)] {
+        let out = render_shot(&cfg, shot_at(Vec3::new(x, 0.0, 0.0)), &outdoor());
+        assert!(onset(&out, near) < onset(&out, far));
+        // Cross-correlation lag: 23 samples of ITD plus the head-shadow group delay.
+        let correlation = |lag: usize| -> f32 {
+            (0..9_600).map(|i| out[i][near] * out[i + lag][far]).sum()
+        };
+        let lag = (0..80).max_by(|&a, &b| correlation(a).total_cmp(&correlation(b))).unwrap();
+        assert!((23..=32).contains(&lag), "lag {lag}");
+        let level = |c: usize| out.iter().map(|f| f[c] * f[c]).sum::<f32>();
+        assert!(level(near) > level(far));
+    }
+    // Facing west (+90 deg) puts a northern source on the right.
+    let listener = Listener { yaw_rad: std::f32::consts::FRAC_PI_2, ..Listener::default() };
+    assert!(listener.lateral(Vec3::new(0.0, 10.0, 0.0)) > 0.99);
+}
+
+#[test]
+fn walls_muffle_and_rooms_reverberate() {
+    let cfg = BgsConfig::default();
+    let shot = shot_at(Vec3::new(0.0, 20.0, 0.0));
+    let clear = render_shot(&cfg, shot, &outdoor());
+    let blocked_env = solve(&RayScene { blocked: true, ..RayScene::default() }, 0);
+    let blocked = render_shot(&cfg, shot, &blocked_env);
+    assert!(energy(&blocked) < 0.5 * energy(&clear));
+    assert!(brightness(&blocked) < brightness(&clear));
+
+    let mine = ShotEvent { mine: true, ..shot_at(Vec3::new(0.0, 1.0, 0.0)) };
+    // Without the recorded tail, anything after the dry shot and reflections is room reverb.
+    let mut dry = cfg.clone();
+    dry.set(Param::Tail, 0.0);
+    let late = |cfg: &BgsConfig, env: &EnvironmentProfile| {
+        energy(&render_shot(cfg, mine, env)[9_600..48_000])
+    };
+    let room = solve(&room(5.0), 7);
+    let (indoor, open) = (late(&dry, &room), late(&dry, &outdoor()));
+    assert!(indoor > 0.0 && indoor > 10.0 * open, "{indoor} vs {open}");
+    let mut unreverberated = cfg.clone();
+    unreverberated.set(Param::Reverb, 0.0);
+    assert!(late(&cfg, &room) > late(&unreverberated, &room));
+}
+
+struct Counting(u32);
+
+impl RayProbe for Counting {
+    fn probe(&mut self, shooter: Vec3, _: Vec3, rays: u32) -> RayScene {
+        self.0 += 1;
+        assert!((MIN_RAYS..=MAX_RAYS).contains(&rays));
+        RayScene::open(shooter)
+    }
+}
+
+#[test]
+fn acoustics_cache_reuses_cells() {
+    let mut core = Core { assets: AssetBank::load(Path::new(SOUNDS), "default").ok(), ..Core::default() };
+    let mut probe = Counting(0);
+    let listener = Listener::default();
+    let mut fire = |core: &mut Core, x: f32, now: f64, mine: bool| {
+        let shot = ShotEvent { mine, ..shot_at(Vec3::new(x, 0.5, 0.5)) };
+        core.on_shot(&shot, &listener, 0, now, &mut probe);
+        probe.0
+    };
+    assert_eq!(fire(&mut core, 0.5, 0.0, true), 1);
+    assert_eq!(fire(&mut core, 1.5, 0.1, true), 1);
+    assert_eq!(fire(&mut core, 2.5, 0.2, false), 1);
+    assert_eq!(fire(&mut core, 9.0, 0.3, false), 2);
+    assert_eq!(fire(&mut core, 9.0, 5.0, false), 3);
+    assert!(core.engine().is_active());
+}
+
+#[test]
+fn suppressed_is_quieter() {
+    let cfg = BgsConfig::default();
+    let loud = shot_at(Vec3::new(0.0, 10.0, 0.0));
+    let quiet = ShotEvent { suppressed: true, ..loud };
+    let a = render_shot(&cfg, loud, &outdoor());
+    let b = render_shot(&cfg, quiet, &outdoor());
+    assert!(energy(&b) > 0.0 && energy(&b) < 0.6 * energy(&a));
+}
+
+#[test]
+fn bullets_crack_or_whoosh() {
+    let cfg = BgsConfig::default();
+    let run = |speed: f32| {
+        let mut engine = DspEngine::default();
+        let bullet = BulletEvent {
+            closest_point: Vec3::new(2.0, 0.0, 0.0),
+            travel_m: 80.0,
+            speed_mps: speed,
+        };
+        engine.trigger_bullet(&cfg, &bullet, &Listener::default());
+        let voices = engine.voice_count();
+        (voices, energy(&render(&mut engine, 1.0)))
+    };
+    let (fast, fast_energy) = run(880.0);
+    let (slow, slow_energy) = run(300.0);
+    assert_eq!((fast, slow), (2, 1));
+    assert!(slow_energy > 0.0 && fast_energy > slow_energy);
+}
+
+#[test]
+fn ini_overrides_parse_and_clamp() {
+    let mut cfg = BgsConfig::default();
+    let rejected = cfg.apply_ini(
+        "[Per weapon]\ntreble_rifle = 8 ; bright\nsuppressed_gas_pistol=1.5\nweapon_63701876 = pistol_B\n\
+         volume = 99\nshot_pistol = 1.2\ncrack_treble = 3\nshot_weapon_362c337e = 2\nenabled = off\n\
+         sound_pack = ../etc\nbogus = 1\nthump = nan\n",
+    );
+    assert_eq!(rejected, ["sound_pack = ../etc", "bogus = 1", "thump = nan"]);
+    assert_eq!(cfg.value_for(Param::Treble, WeaponClass::Rifle, 0), 8.0);
+    assert_eq!(cfg.value_for(Param::SuppressedGas, WeaponClass::Pistol, 0), 1.5);
+    assert_eq!(cfg.value_for(Param::Shot, WeaponClass::Pistol, PISTOL), 2.0);
+    assert_eq!(cfg.value_for(Param::Shot, WeaponClass::Pistol, 0), 1.2);
+    assert_eq!(cfg.get(Param::CrackTreble), 3.0);
+    assert_eq!(cfg.get(Param::Volume), 3.0);
+    assert!(!cfg.flag(Param::Enabled));
+    assert_eq!(cfg.overrides.weapon_pack[&0x6370_1876], "pistol_B");
+}
+
+#[test]
+fn weapon_table_is_complete() {
+    let mut hashes: Vec<u32> = WEAPONS.iter().map(|w| w.weapon_hash).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    assert_eq!(hashes.len(), 53);
+    for w in &WEAPONS {
+        assert!(PACKS.contains(&w.pack_key));
+        assert!(w.pack_key.starts_with(w.class.name()), "{}", w.display_name);
+    }
+    assert_eq!(weapons::resolve(PISTOL).display_name, "Girardi ES9");
+    assert!(weapons::lookup(1).is_none());
+    assert_eq!(weapons::resolve(1).pack_key, "pistol_A");
+    assert_eq!(WeaponClass::parse("SMG"), Some(WeaponClass::Smg));
+}
+
+#[test]
+fn limiter_survives_stress() {
+    let mut cfg = BgsConfig::default();
+    for (key, value) in [("volume", "2"), ("bass_db", "12"), ("shot", "3"), ("stereo_width", "2"), ("ear_ringing", "1")] {
+        assert!(cfg.apply(key, value));
+    }
+    let env = solve(&room(1.0), 1);
+    let mut engine = DspEngine::default();
+    let pack = bank().pack("shotgun_A").unwrap();
+    for _ in 0..16 {
+        let shot = ShotEvent { mine: true, ..shot_at(Vec3::new(0.0, 1.0, 0.0)) };
+        engine.trigger_shot(pack, &cfg, &shot, &Listener::default(), &env);
+    }
+    assert!(engine.voice_count() <= MAX_VOICES);
+    let out = render(&mut engine, 12.0);
+    assert!(out.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.0));
+    assert!(energy(&out) > 0.0);
+    assert!(!engine.is_active(), "engine must go idle");
+}
+
+#[test]
+fn mute_signatures_are_pinned() {
+    assert_eq!((MUTE_HOOK_RVA, MUTE_META_RVA, AUDIO_METADATA_MGR_RVA), (0x04a7680, 0x04dd3550, 0x0764e3a8));
+    assert_eq!(MUTE_HOOK_PROLOGUE.len(), 17);
+    assert_eq!(MUTE_HOOK_PROLOGUE[10..], [0x48, 0x81, 0xEC, 0xE0, 0x03, 0x00, 0x00]);
+    assert_eq!(MUTE_META_SIGNATURE.len(), 16);
+    assert_eq!(MUTE_META_SIGNATURE[13..], [0xE8, 0x2E, 0xFE]);
+}
+
+#[test]
+fn mute_classification() {
+    let gun = 0x0090_0000_0000_1234_u64;
+    let on = Gates { enabled: true, npc: true, depth: 0 };
+    let verdict = |r, g, c| classify(r, g, || c);
+    assert_eq!(verdict(gun, on, Some(0xE391_E9E5)), Verdict::MutePlayer);
+    assert_eq!(verdict(0x0090_0000_001D_D4AE, on, None), Verdict::MutePlayer);
+    for category in [0x150B_2893, 0x4F48_5502, 0xA196_0D7D, 0xD19A_5391] {
+        assert_eq!(verdict(gun, on, Some(category)), Verdict::MuteNpc);
+        assert_eq!(verdict(gun, Gates { npc: false, ..on }, Some(category)), Verdict::Forward);
+    }
+    assert_eq!(verdict(gun, on, Some(0x1234_5678)), Verdict::Forward);
+    assert_eq!(verdict(gun, on, None), Verdict::Forward);
+    for (sound, gates) in [
+        (0x9000_0000_001D_D4AE, on),
+        (0x001D_D4AE, on),
+        (gun, Gates { enabled: false, ..on }),
+        (gun, Gates { depth: 1, ..on }),
+    ] {
+        assert_eq!(classify(sound, gates, || panic!("no lookup")), Verdict::Forward);
+    }
+}
+
+#[test]
+fn shot_trigger_deduplicates() {
+    let mut t = ShotTrigger::default();
+    // Without the hook, a held trigger repeats on the cooldown.
+    assert_eq!(t.update(0.0, true, 0), Some(TriggerSource::Rising));
+    assert_eq!(t.update(0.05, true, 0), None);
+    assert_eq!(t.update(0.12, true, 0), Some(TriggerSource::AutoHeld));
+    // While the hook is reporting, the held flag alone never repeats.
+    assert_eq!(t.update(0.14, true, 1), None);
+    assert_eq!(t.update(0.4, true, 1), None);
+    // Half a second without a pulse hands a held trigger back to the cooldown.
+    assert_eq!(t.update(1.0, true, 1), Some(TriggerSource::AutoHeld));
+    // A shot the flag never showed counts once, layers included.
+    assert_eq!(t.update(1.1, false, 1), None);
+    assert_eq!(t.update(1.5, false, 2), Some(TriggerSource::MissedPulse));
+    assert_eq!(t.update(1.6, false, 3), None);
+    t.reset(9);
+    assert_eq!(t.update(2.0, false, 9), None);
+}
+
+#[test]
+fn single_shot_never_bursts() {
+    for held_frames in [1, 2] {
+        let mut t = ShotTrigger::default();
+        let mut shots = 0;
+        for frame in 0..60 {
+            // Layers at about +60, +110 and +160 ms.
+            let muted = [4, 7, 10].iter().filter(|&&at| frame >= at).count() as u64;
+            let now = f64::from(frame) / 60.0;
+            shots += usize::from(t.update(now, frame < held_frames, muted).is_some());
+        }
+        assert_eq!(shots, 1);
+    }
+}
+
+#[test]
+fn full_auto_triggers_every_round() {
+    let mut t = ShotTrigger::default();
+    let mut sources = Vec::new();
+    for ms in (0..800).step_by(16) {
+        let muted = ms / 80 + 1;
+        sources.extend(t.update(ms as f64 / 1_000.0, true, muted));
+    }
+    assert_eq!(sources.len(), 10);
+    assert_eq!(sources[0], TriggerSource::Rising);
+    assert!(sources[1..].iter().all(|&s| s == TriggerSource::AutoPulse));
+}
+
+#[test]
+fn early_reflections_stay_quiet() {
+    let env = solve(&scene(64, &[(1, 20.0, 1e3, 0)]), 0);
+    assert!(solve(&room(1.0), 0).mirrors.iter().all(|m| m.gain <= 1.0));
+    assert!(!env.mirrors.is_empty());
+
+    let mut cfg = BgsConfig::default();
+    cfg.set(Param::Tail, 0.0);
+    cfg.set(Param::GroundEcho, 0.0);
+    cfg.set(Param::Reverb, 0.0);
+    let shot = shot_at(Vec3::new(0.0, 1.0, 0.0));
+    let mut bare = env.clone();
+    bare.mirrors.clear();
+    let direct = render_shot(&cfg, shot, &bare);
+    let both = render_shot(&cfg, shot, &env);
+    let peak = |frames: &mut dyn Iterator<Item = f32>| frames.fold(0.0f32, |m, x| m.max(x.abs()));
+    let blast = peak(&mut direct.iter().flatten().copied());
+    let echo = peak(&mut both.iter().flatten().zip(direct.iter().flatten()).map(|(a, b)| a - b));
+    assert!(echo > 0.0 && echo < 0.25 * blast, "{echo} vs {blast}");
+}
+
+#[test]
+fn distant_echoes_survive_a_muted_tail() {
+    let render_with = |distant: &str| {
+        let mut cfg = BgsConfig::default();
+        assert!(cfg.apply("tail", "0.0") && cfg.apply("distant", distant));
+        render_shot(&cfg, shot_at(Vec3::new(0.0, 5.0, 0.0)), &outdoor())
+    };
+    let (with, without) = (render_with("1.0"), render_with("0.0"));
+    let echo: Vec<[f32; 2]> =
+        with.iter().zip(&without).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]).collect();
+    assert!(energy(&echo) > 1e-4, "{}", energy(&echo));
+}
+
+fn window_rms(tail: &[[f32; 2]]) -> f64 {
+    (energy(&tail[16_800..57_600]) / (40_800.0 * 2.0)).sqrt()
+}
+
+#[test]
+fn levels_scale_shots_while_tails_are_rms_normalized() {
+    let root = scratch("tail-level");
+    for entry in std::fs::read_dir(SOUNDS).unwrap().flatten() {
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), root.join(entry.file_name())).unwrap();
+        }
+    }
+    std::fs::write(root.join("levels.txt"), "pistol_A_shot1 0.0\npistol_A_tail 0.0\n").unwrap();
+    let assets = AssetBank::load(&root, "default").unwrap();
+    let pistol = assets.pack("pistol_A").unwrap();
+    assert!(pistol.shots[0].iter().all(|&x| x == 0.0));
+    assert!(pistol.shots[1].iter().any(|&x| x != 0.0));
+    for (key, scale) in [
+        ("pistol_A", 0.75),
+        ("revolver_A", 1.1),
+        ("smg_B", 0.7),
+        ("shotgun_C", 2.0),
+        ("rifle_A", 1.0),
+        ("sniper_B", 4.5),
+        ("lmg_B", 1.2),
+    ] {
+        let rms = window_rms(&assets.pack(key).unwrap().tail);
+        assert!((rms / (0.00095 * scale) - 1.0).abs() < 0.01, "{key} {rms}");
+    }
+    assert_eq!(assets.pack("sniper_A").unwrap().tail, assets.pack("sniper_B").unwrap().tail);
+
+    // An all-zero tail stays silent instead of dividing by zero.
+    let path = root.join("pistol_A_tail.wav");
+    let mut wav = std::fs::read(&path).unwrap();
+    let data = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+    wav[data..].fill(0);
+    std::fs::write(&path, wav).unwrap();
+    let assets = AssetBank::load(&root, "default").unwrap();
+    let tail = &assets.pack("pistol_A").unwrap().tail;
+    assert!(!tail.is_empty() && tail.iter().flatten().all(|&x| x == 0.0));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bgs-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn packs_enumerate_and_swap_live() {
+    let root = scratch("packs");
+    for pack in ["default", "quiet"] {
+        std::fs::create_dir(root.join(pack)).unwrap();
+        for entry in std::fs::read_dir(SOUNDS).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), root.join(pack).join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    std::fs::create_dir(root.join("empty")).unwrap();
+    let levels: String = PACKS
+        .iter()
+        .flat_map(|p| (1..=4).map(move |i| format!("{p}_shot{i} 0.0\n")))
+        .collect();
+    std::fs::write(root.join("quiet/levels.txt"), levels).unwrap();
+    assert_eq!(crate::assets::list_packs(&root), ["default", "quiet"]);
+
+    let peak = |core: &Core| {
+        let pack = core.assets.as_ref().unwrap().pack("pistol_A").unwrap();
+        pack.shots[0].iter().fold(0.0_f32, |m, x| m.max(x.abs()))
+    };
+    let mut core = Core::default();
+    core.load_pack(&root, "default").unwrap();
+    assert!(peak(&core) > 0.0);
+    core.load_pack(&root, "quiet").unwrap();
+    assert_eq!(peak(&core), 0.0);
+    assert!(core.load_pack(&root, "empty").is_err());
+    assert_eq!(peak(&core), 0.0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn overrides_template_and_menu_precedence() {
+    let dir = scratch("ini");
+    settings::ensure_overrides(&dir).unwrap();
+    let path = dir.join("overrides.ini");
+    assert!(BgsConfig::default().apply_ini(&std::fs::read_to_string(&path).unwrap()).is_empty());
+    std::fs::write(&path, "shot_weapon_362C337E = 2").unwrap();
+    settings::ensure_overrides(&dir).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let values = Values { params: vec![(Param::Volume, 1.5)], pistol_level: 0.5, pack: "x".into() };
+    let (config, rejected) = settings::build_config(&values, &[text]);
+    assert!(rejected.is_empty());
+    assert_eq!(config.get(Param::Volume), 1.5);
+    assert_eq!(config.value_for(Param::Shot, WeaponClass::Pistol, PISTOL), 2.0);
+    assert_eq!(config.value_for(Param::Shot, WeaponClass::Pistol, 1), 0.5);
+    assert_eq!(config.sound_pack, "x");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn feeder_stays_near_the_target_latency() {
+    let mut engine = DspEngine::default();
+    let queued = std::cell::Cell::new(0);
+    let write = |block: &[f32]| {
+        queued.set(queued.get() + block.len() / 2);
+        block.len()
+    };
+    let mut residual = crate::feeder::Residual::default();
+    crate::feeder::fill(&mut engine, &mut residual, || queued.get(), write);
+    assert_eq!(queued.get(), 0, "idle engine writes nothing");
+    let pack = bank().pack("pistol_A").unwrap();
+    let shot = shot_at(Vec3::default());
+    engine.trigger_shot(pack, &BgsConfig::default(), &shot, &Listener::default(), &outdoor());
+    crate::feeder::fill(&mut engine, &mut residual, || queued.get(), write);
+    assert_eq!(queued.get(), 1_280);
+}
+
+#[test]
+fn feeder_delivers_commands_without_blocking_the_sender() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    use crate::feeder::{AudioCmd, Feeder, QUEUE_DEPTH, TARGET_FRAMES};
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // The fake stream starts full, so voices stay put; `stall` wedges the audio thread.
+    let full = Arc::new(AtomicBool::new(true));
+    let stall = Arc::new(AtomicBool::new(false));
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let (blocks_tx, blocks) = mpsc::channel::<f32>();
+    let (stalled_tx, stalled) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (is_full, is_stalling, flushed) = (full.clone(), stall.clone(), flushes.clone());
+    let mut feeder = Feeder::start(
+        7,
+        DspEngine::default(),
+        move || {
+            if is_stalling.swap(false, Ordering::SeqCst) {
+                stalled_tx.send(()).unwrap();
+                let _ = released.recv();
+            }
+            if is_full.load(Ordering::SeqCst) { TARGET_FRAMES } else { 0 }
+        },
+        move |block| {
+            let _ = blocks_tx.send(block.iter().fold(0.0, |peak, x| x.abs().max(peak)));
+            block.len()
+        },
+        move || {
+            flushed.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .unwrap();
+    assert_eq!(feeder.voice_count(), 0);
+
+    let shot = || AudioCmd::Shot {
+        pack: bank().pack("pistol_A").unwrap().clone(),
+        config: BgsConfig::default(),
+        shot: shot_at(Vec3::default()),
+        listener: Listener::default(),
+        env: outdoor(),
+    };
+    assert!(feeder.send(shot()));
+    wait("shot", || feeder.voice_count() > 0);
+    let after_shot = feeder.voice_count();
+    let bullet = BulletEvent {
+        closest_point: Vec3::new(2.0, 0.0, 0.0),
+        travel_m: 50.0,
+        speed_mps: 800.0,
+    };
+    assert!(feeder.send(AudioCmd::Bullet {
+        config: BgsConfig::default(),
+        bullet,
+        listener: Listener::default(),
+    }));
+    wait("bullet", || feeder.voice_count() > after_shot);
+    assert!(feeder.send(AudioCmd::Reset));
+    wait("reset", || feeder.voice_count() == 0 && flushes.load(Ordering::SeqCst) == 1);
+
+    // A muted master must reach the mixer before the next render.
+    let mut muted = BgsConfig::default();
+    muted.set(Param::Volume, 0.0);
+    stall.store(true, Ordering::SeqCst);
+    stalled.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(feeder.send(shot()));
+    assert!(feeder.send(AudioCmd::SetMaster { config: muted }));
+    full.store(false, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(blocks.recv_timeout(Duration::from_secs(10)).unwrap(), 0.0);
+
+    // With the audio thread wedged, a full queue rejects instead of blocking.
+    full.store(true, Ordering::SeqCst);
+    stall.store(true, Ordering::SeqCst);
+    stalled.recv_timeout(Duration::from_secs(10)).unwrap();
+    for _ in 0..QUEUE_DEPTH {
+        assert!(feeder.send(AudioCmd::Reset));
+    }
+    assert!(!feeder.send(AudioCmd::Reset));
+    assert!(!feeder.send(shot()));
+    release.send(()).unwrap();
+    feeder.stop();
+}
+
+/// Sparse fake title memory; reads outside a mapped region fail.
+#[derive(Default)]
+struct Fake(Vec<(usize, Vec<u8>)>);
+
+impl Guarded for Fake {
+    fn bytes(&self, addr: usize, out: &mut [u8]) -> bool {
+        self.0.iter().any(|(at, data)| {
+            let found = addr.checked_sub(*at).and_then(|o| data.get(o..o + out.len()));
+            found.map(|f| out.copy_from_slice(f)).is_some()
+        })
+    }
+}
+
+fn pool_header(capacity: u32, count: u32, stride: u32) -> [u8; 56] {
+    let mut raw = [0; 56];
+    raw[0x00..0x08].copy_from_slice(&0x3000_u64.to_le_bytes());
+    raw[0x08..0x0c].copy_from_slice(&stride.to_le_bytes());
+    raw[0x0c..0x10].copy_from_slice(&capacity.to_le_bytes());
+    raw[0x10..0x14].copy_from_slice(&count.to_le_bytes());
+    raw[0x28..0x30].copy_from_slice(&0x2000_u64.to_le_bytes());
+    raw[0x30..0x34].copy_from_slice(&0x6_u32.to_le_bytes());
+    raw
+}
+
+#[test]
+fn world_signatures_are_pinned() {
+    assert_eq!((PEDS_SIG1_RVA, PEDS_SIG2_RVA, PED_POOL_RVA), (0x04e4bc50, 0x002a6520, 0x0abb6918));
+    assert_eq!((BULLETS_SIG1_RVA, BULLETS_SIG2_RVA), (0x0253d017, 0x0253cd0a));
+    assert_eq!((BULLET_COUNT_RVA, BULLET_ARRAY_RVA), (0x095874f8, 0x095871d8));
+    assert_eq!(PEDS_SIG1[20..], [0xc1, 0xc1, 0xf9, 0x1f]);
+    assert_eq!(PEDS_SIG2[34..], [0x01, 0x75, 0x1e]);
+    assert_eq!(BULLETS_SIG1[42..], [0x8d, 0x7c, 0x24, 0x20]);
+    assert_eq!(BULLETS_SIG2[96..], [0xc5, 0xd8, 0x5c, 0xe5]);
+    // The RIP-relative loads must point at the globals used here.
+    let target = |rva: usize, sig: &[u8], disp: usize| {
+        let d = u32::from_le_bytes(std::array::from_fn(|i| sig[disp + i]));
+        rva + disp + 4 + d as usize
+    };
+    assert_eq!(target(BULLETS_SIG1_RVA, &BULLETS_SIG1, 3), BULLET_COUNT_RVA);
+    assert_eq!(target(BULLETS_SIG1_RVA, &BULLETS_SIG1, 37), BULLET_ARRAY_RVA);
+}
+
+#[test]
+fn ped_pool_is_validated_and_masked() {
+    let pool = PedPoolHeader::parse(&pool_header(4, 3, 0x40)).unwrap();
+    assert!(pool.is_active(0x6) && pool.is_active(0xF));
+    assert!(!pool.is_active(0x2) && !pool.is_active(0));
+    for (capacity, count, stride) in [(0, 0, 0x40), (0x10001, 0, 0x40), (4, 5, 0x40), (4, 1, 0x3F), (4, 1, 0x4001)] {
+        assert_eq!(PedPoolHeader::parse(&pool_header(capacity, count, stride)), None);
+    }
+    assert_eq!(PedPoolHeader::parse(&[0; 56]), None);
+
+    let base = 0x1000_0000;
+    let flags: Vec<u8> = [6_u32, 2, 7, 6].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut peds = vec![0; 0x100];
+    // Slot 2 is active but not a ped; slot 1 is a ped but inactive.
+    for (slot, kind) in [3, 3, 4, 3].into_iter().enumerate() {
+        peds[slot * 0x40 + 0x30] = kind;
+    }
+    let memory = Fake(vec![
+        (base + PED_POOL_RVA, 0x1000_u64.to_le_bytes().to_vec()),
+        (0x1000, pool_header(4, 3, 0x40).to_vec()),
+        (0x2000, flags),
+        (0x3000, peds),
+    ]);
+    assert_eq!(active_peds(&memory, base), [0x3000, 0x30C0]);
+    assert!(active_peds(&Fake::default(), base).is_empty());
+
+    assert!(valid_handle([1, 2]));
+    for bad in [[0, 1], [1, 0], [0xFFFF_FFFF, 1], [1, 0xFFFF_FFFF_0000_0001]] {
+        assert!(!valid_handle(bad));
+    }
+}
+
+#[test]
+fn npc_shots_deduplicate() {
+    let (npc, player) = ([1, 1], [9, 9]);
+    let run = |ped, frames: u32, held: &dyn Fn(u32) -> bool| {
+        let mut t = NpcShotTracker::default();
+        (0..frames).filter(|&f| t.update(ped, player, held(f), f64::from(f) / 60.0)).count()
+    };
+    assert_eq!(run(npc, 60, &|f| f < 2), 1);
+    // A flickering flag inside the cooldown is one round.
+    assert_eq!(run(npc, 60, &|f| f == 0 || f == 2), 1);
+    // Pulsed full-auto at 10 Hz, then a held flag at the repeat rate.
+    assert_eq!(run(npc, 60, &|f| f % 6 == 0), 10);
+    assert_eq!(run(npc, 60, &|_| true), 9);
+    assert_eq!(run(player, 60, &|_| true), 0);
+
+    let mut t = NpcShotTracker::default();
+    assert!(t.update(npc, player, true, 0.0));
+    t.prune(0.5);
+    assert_eq!(t.len(), 1);
+    t.prune(2.0);
+    assert!(t.is_empty());
+}
+
+fn bullet(ptr: usize, prev: [f32; 3], cur: [f32; 3]) -> Bullet {
+    let v = |[x, y, z]: [f32; 3]| Vec3::new(x, y, z);
+    Bullet { ptr, prev: v(prev), cur: v(cur) }
+}
+
+#[test]
+fn flyby_closest_approach_and_rejection() {
+    let far = Ear { player: Vec3::new(0.0, -50.0, 0.0), ..Ear::default() };
+    let pass = bullet(1, [2.0, -8.0, 0.0], [2.0, 8.0, 0.0]);
+    let (closest, miss, length) = closest_approach(&pass, &far).unwrap();
+    assert_eq!((closest.x, closest.y, miss, length), (2.0, 0.0, 2.0, 16.0));
+    for rejected in [
+        bullet(1, [2.0, 1.0, 0.0], [2.0, 8.0, 0.0]),
+        bullet(1, [2.0, -8.0, 0.0], [2.0, -1.0, 0.0]),
+        bullet(1, [0.1, -8.0, 0.0], [0.1, 8.0, 0.0]),
+        bullet(1, [26.0, -8.0, 0.0], [26.0, 8.0, 0.0]),
+        bullet(1, [2.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+        bullet(1, [f32::NAN, -8.0, 0.0], [2.0, 8.0, 0.0]),
+    ] {
+        assert!(closest_approach(&rejected, &far).is_none(), "{rejected:?}");
+    }
+    let muzzle = Ear { player: Vec3::new(2.0, -9.0, 0.0), ..Ear::default() };
+    assert!(closest_approach(&pass, &muzzle).is_none());
+    let into = bullet(1, [2.0, -8.0, 0.0], [2.0, 0.5, 0.0]);
+    let hit = Ear { player: Vec3::new(2.0, 1.0, 0.0), player_shooting: true, ..Ear::default() };
+    assert!(closest_approach(&into, &hit).is_none());
+    assert!(closest_approach(&into, &Ear { player_shooting: false, ..hit }).is_some());
+}
+
+#[test]
+fn flyby_speed_and_dedup() {
+    let ear = Ear { player: Vec3::new(0.0, -50.0, 0.0), ..Ear::default() };
+    let fast = bullet(1, [2.0, -8.0, 0.0], [2.0, 8.0, 0.0]);
+    let slow = bullet(2, [2.0, -1.0, 0.0], [2.0, 1.0, 0.0]);
+    let mut t = FlybyTracker::default();
+    let out = t.update(&[fast, slow], &ear, 1.0 / 60.0, 0.0, 343.0);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].supersonic && out[0].event.speed_mps > 343.0);
+    assert!(!out[1].supersonic && out[1].event.speed_mps <= 343.0);
+    assert!(t.update(&[fast, slow], &ear, 1.0 / 60.0, 0.15, 343.0).is_empty());
+    assert_eq!(t.update(&[fast], &ear, 1.0 / 60.0, 0.25, 343.0).len(), 1);
+}
+
+#[test]
+fn flyby_respects_sound_speed_and_recycled_pointers() {
+    let ear = Ear { player: Vec3::new(0.0, -50.0, 0.0), ..Ear::default() };
+    // 5 m in one 30 FPS frame is 150 m/s.
+    let round = bullet(1, [2.0, -2.5, 0.0], [2.0, 2.5, 0.0]);
+    let heard = |speed_of_sound| {
+        FlybyTracker::default().update(&[round], &ear, 1.0 / 30.0, 0.0, speed_of_sound)[0]
+    };
+    let slow = heard(343.0);
+    assert!(!slow.supersonic && slow.event.speed_mps <= 343.0);
+    let fast = heard(100.0);
+    assert!(fast.supersonic && fast.event.speed_mps > 100.0);
+
+    let mut t = FlybyTracker::default();
+    assert_eq!(t.update(&[round], &ear, 1.0 / 30.0, 0.0, 343.0).len(), 1);
+    let near = bullet(1, [2.0, -12.0, 0.0], [2.0, 2.5, 0.0]);
+    assert!(t.update(&[near], &ear, 1.0 / 30.0, 0.05, 343.0).is_empty());
+    let recycled = bullet(1, [2.0, -20.0, 0.0], [2.0, 2.5, 0.0]);
+    assert_eq!(t.update(&[recycled], &ear, 1.0 / 30.0, 0.1, 343.0).len(), 1);
+}
+
+#[test]
+fn ped_scan_stops_at_the_live_count() {
+    let base = 0x1000_0000;
+    let flags: Vec<u8> = [6_u32; 8].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut peds = vec![0; 0x200];
+    (0..8).for_each(|slot| peds[slot * 0x40 + 0x30] = 3);
+    let memory = Fake(vec![
+        (base + PED_POOL_RVA, 0x1000_u64.to_le_bytes().to_vec()),
+        (0x1000, pool_header(8, 2, 0x40).to_vec()),
+        (0x2000, flags),
+        (0x3000, peds),
+    ]);
+    // Every slot looks live, but only the counted two are scanned.
+    assert_eq!(active_peds(&memory, base), [0x3000, 0x3040]);
+}
+
+#[test]
+fn feeder_keeps_what_the_stream_refused() {
+    use std::cell::RefCell;
+
+    use crate::feeder::{Residual, TARGET_FRAMES, fill};
+
+    let start = || {
+        let mut engine = DspEngine::default();
+        let pack = bank().pack("pistol_A").unwrap();
+        let shot = shot_at(Vec3::default());
+        engine.trigger_shot(pack, &BgsConfig::default(), &shot, &Listener::default(), &outdoor());
+        engine
+    };
+    let mut expected = vec![0.0; 4 * 512];
+    let mut reference = start();
+    expected.chunks_mut(512).for_each(|c| reference.render(c));
+
+    let (mut engine, mut residual) = (start(), Residual::default());
+    let taken = RefCell::new(Vec::new());
+    // Nothing, part of a chunk, an odd count, then everything.
+    for accept in [0, 100, 0, 301, 1, usize::MAX] {
+        fill(&mut engine, &mut residual, || taken.borrow().len() / 2, |block| {
+            let n = block.len().min(accept);
+            // The host takes whole frames only.
+            taken.borrow_mut().extend_from_slice(&block[..n & !1]);
+            n
+        });
+    }
+    let taken = taken.into_inner();
+    assert!(residual.is_empty() && taken.len() >= TARGET_FRAMES);
+    assert!(taken.len() >= expected.len());
+    assert_eq!(taken[..expected.len()], expected[..]);
+}
+
+#[test]
+fn camera_rotation_may_be_all_zeros() {
+    use crate::natives::{unpack_nonzero_vec, unpack_vec};
+
+    let north = unpack_vec([0, 0]).unwrap();
+    assert_eq!((north.x, north.y, north.z), (0.0, 0.0, 0.0));
+    assert!(unpack_nonzero_vec([0, 0]).is_none());
+}
+
+#[test]
+fn blasts_survive_voice_stealing() {
+    let cfg = BgsConfig::default();
+    let pack = bank().pack("pistol_A").unwrap();
+    // The only audible voice: a blast without tail or ground bounce.
+    let mut blast = cfg.clone();
+    blast.set(Param::Tail, 0.0);
+    blast.set(Param::GroundEcho, 0.0);
+    // Near-silent filler that still takes blast, bounce and tail slots.
+    let mut filler = cfg.clone();
+    // The pistol class override outranks the global level.
+    assert!(filler.apply("shot_pistol", "0") && filler.apply("thump_pistol", "0"));
+    filler.set(Param::Tail, 0.001);
+    let near = shot_at(Vec3::new(0.0, 5.0, 0.0));
+    let listener = Listener::default();
+    let mut engine = DspEngine::default();
+    let mut reference = DspEngine::default();
+    engine.trigger_shot(pack, &blast, &near, &listener, &outdoor());
+    reference.trigger_shot(pack, &blast, &near, &listener, &outdoor());
+    // Echoes and tails outlast the first blast, so it was the old eviction choice.
+    for _ in 0..MAX_VOICES * 2 / 3 {
+        engine.trigger_shot(pack, &filler, &near, &listener, &outdoor());
+    }
+    assert_eq!(engine.voice_count(), MAX_VOICES);
+    let expected = energy(&render(&mut reference, 0.08));
+    let kept = energy(&render(&mut engine, 0.08));
+    assert!(expected > 0.0 && kept > 0.9 * expected, "first blast was stolen: {kept} vs {expected}");
+}
+
+#[test]
+fn zeroed_echo_and_tail_take_no_voices() {
+    let env = solve(&room(5.0), 0);
+    let mut cfg = BgsConfig::default();
+    for param in [Param::Echo, Param::Tail, Param::Distant, Param::GroundEcho] {
+        cfg.set(param, 0.0);
+    }
+    let mut engine = DspEngine::default();
+    let pack = bank().pack("pistol_A").unwrap();
+    let far = shot_at(Vec3::new(0.0, 150.0, 0.0));
+    engine.trigger_shot(pack, &cfg, &far, &Listener::default(), &env);
+    assert_eq!(engine.voice_count(), 1);
+}
+
+#[test]
+fn hostile_numbers_are_harmless() {
+    let mut filter = OnePole::new(1_000.0);
+    let before = filter.low(1.0);
+    for bad in [f32::NAN, f32::INFINITY] {
+        assert_eq!(filter.low(bad), before);
+    }
+    assert!(filter.low(1.0).is_finite());
+
+    let cfg = BgsConfig::default();
+    let mut engine = DspEngine::default();
+    render(&mut engine, 0.1);
+    let point = Vec3::new(2.0, 0.0, 0.0);
+    let listener = Listener::default();
+    for speed_mps in [f32::INFINITY, f32::NAN] {
+        let bullet = BulletEvent { closest_point: point, travel_m: 10.0, speed_mps };
+        engine.trigger_bullet(&cfg, &bullet, &listener);
+    }
+    assert_eq!(engine.voice_count(), 0);
+    let bullet = BulletEvent { closest_point: point, travel_m: f32::MAX, speed_mps: 300.0 };
+    engine.trigger_bullet(&cfg, &bullet, &listener);
+    render(&mut engine, 11.0);
+    assert!(!engine.is_active(), "arrival is capped at 10 s");
+}
+
+#[test]
+fn reverb_hears_input_late_in_a_long_block() {
+    let env = solve(&room(5.0), 7);
+    let mut cfg = BgsConfig::default();
+    cfg.set(Param::Tail, 0.0);
+    let pack = bank().pack("pistol_A").unwrap();
+    // The blast arrives 1 s into a single 6 s block and must still ring out afterwards.
+    let far = shot_at(Vec3::new(0.0, 343.0, 0.0));
+    let run = |block: usize| {
+        let mut engine = DspEngine::default();
+        engine.trigger_shot(pack, &cfg, &far, &Listener::default(), &env);
+        let mut out = vec![0.0; 6 * 96_000];
+        out.chunks_mut(block).for_each(|c| engine.render(c));
+        assert!(!engine.is_active());
+        out
+    };
+    let (whole, small) = (run(6 * 96_000), run(512));
+    assert_eq!(whole, small);
+    assert!(whole[2 * 72_000..2 * 96_000].iter().any(|x| x.abs() > 1e-6));
+}
+
+#[test]
+fn exhausted_ray_budget_skips_the_probe() {
+    let mut core = Core { assets: AssetBank::load(Path::new(SOUNDS), "default").ok(), ..Core::default() };
+    let mut probe = Counting(0);
+    let listener = Listener::default();
+    let mut budget = MAX_SYNC_MISSES_PER_TICK;
+    for x in [0.0, 30.0, 60.0, 90.0] {
+        let shot = shot_at(Vec3::new(x, 1.0, 0.0));
+        assert!(core.on_shot_budgeted(&shot, &listener, 0, 0.0, &mut probe, &mut budget).is_some());
+    }
+    assert_eq!((probe.0, budget, core.cache.misses), (1, 1, 1));
+}
+
+#[test]
+fn ini_cannot_defeat_the_toggle() {
+    let values = Values {
+        params: vec![(Param::Enabled, 0.0)],
+        pistol_level: f32::NAN,
+        pack: "default".into(),
+    };
+    let ini = ["enabled = 1\nshot_pistol = 1.5".to_owned()];
+    let (config, rejected) = settings::build_config(&values, &ini);
+    assert!(rejected.is_empty() && !config.flag(Param::Enabled));
+    assert_eq!(config.value_for(Param::Shot, WeaponClass::Pistol, 0), 1.5);
+}
+
+#[test]
+fn hostile_packs_are_rejected() {
+    for name in ["../escape", "", "a/b"] {
+        let error = AssetBank::load(Path::new(SOUNDS), name).err().unwrap();
+        assert!(error.contains("invalid pack name"), "{error}");
+    }
+    let wav = |channels: u16, data: &[u8]| {
+        let mut out = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0".to_vec();
+        out.extend(channels.to_le_bytes());
+        out.extend(48_000_u32.to_le_bytes());
+        out.extend([0; 6]);
+        out.extend(16_u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+        crate::assets::parse_wav(&out)
+    };
+    assert!(wav(2, &[0; 8]).is_ok());
+    assert!(wav(2, &[0; 6]).is_err());
+    assert!(wav(1, &[0; 3]).is_err());
+}
+
+#[test]
+fn bullet_array_is_read_defensively() {
+    let base = 0x1000_0000;
+    let mut batch = vec![0; 0x200];
+    batch[0x170..0x178].copy_from_slice(&0x5000_u64.to_le_bytes());
+    batch[0x1f0..0x1f4].copy_from_slice(&2_u32.to_le_bytes());
+    let floats = [1.0_f32, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0];
+    let memory = |count: u32| {
+        Fake(vec![
+            (base + BULLET_COUNT_RVA, count.to_le_bytes().to_vec()),
+            (base + BULLET_ARRAY_RVA, [0_u64, 0x4000].iter().flat_map(|p| p.to_le_bytes()).collect()),
+            (0x4000, batch.clone()),
+            (0x5000, floats.iter().flat_map(|f| f.to_le_bytes()).collect()),
+        ])
+    };
+    let found = read_bullets(&memory(2), base);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].ptr, found[0].cur.x, found[0].prev.z), (0x5000, 1.0, 6.0));
+    assert!(read_bullets(&memory(101), base).is_empty());
+    batch[0x1f0] = 17;
+    let memory = Fake(vec![
+        (base + BULLET_COUNT_RVA, 1_u32.to_le_bytes().to_vec()),
+        (base + BULLET_ARRAY_RVA, 0x4000_u64.to_le_bytes().to_vec()),
+        (0x4000, batch),
+    ]);
+    assert!(read_bullets(&memory, base).is_empty());
+}
+
+#[test]
+fn outdoor_shot_has_audible_tail_and_echo() {
+    let shot = ShotEvent { mine: true, ..shot_at(Vec3::new(0.0, 2.0, 0.0)) };
+    let out = render_shot(&BgsConfig::default(), shot, &outdoor());
+    let rms = |from_ms: usize, to_ms: usize| {
+        let window = &out[from_ms * 48..to_ms * 48];
+        (energy(window) / (2 * window.len()) as f64).sqrt()
+    };
+    let (blast, after) = (rms(0, 90), rms(120, 1000));
+    assert!(after >= 0.025 * blast, "tail {after} vs blast {blast}");
+}
+
+/// A rifle (no class overrides) with every shaping stage off.
+fn flat_shape(extra: &[(Param, f32)]) -> Vec<f32> {
+    let mut cfg = BgsConfig::default();
+    for param in [Param::Thump, Param::Punch, Param::Treble, Param::Snap] {
+        cfg.set(param, 0.0);
+    }
+    cfg.set(Param::Shot, 1.0);
+    for &(param, value) in extra {
+        cfg.set(param, value);
+    }
+    let clip = &bank().pack("rifle_A").unwrap().shots[0];
+    DspEngine::default().shape(clip, &cfg, WeaponClass::Rifle, &ShotEvent::default())
+}
+
+fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt()
+}
+
+fn below(x: &[f32], cutoff_hz: f32) -> f32 {
+    let (mut a, mut b) = (OnePole::new(cutoff_hz), OnePole::new(cutoff_hz));
+    x.iter().map(|&x| b.low(a.low(x)).powi(2)).sum()
+}
+
+#[test]
+fn body_envelope_lifts_the_shot() {
+    let clip = &bank().pack("rifle_A").unwrap().shots[0];
+    let shaped = flat_shape(&[]);
+    let lift = rms(&shaped[480..3_840]) / rms(&clip[480..3_840]);
+    assert!(lift > 1.7, "{lift}");
+}
+
+#[test]
+fn punch_thickens_and_thump_adds_bass() {
+    let density = |x: &[f32]| rms(x) / x.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
+    let (dry, punched) = (flat_shape(&[]), flat_shape(&[(Param::Punch, 0.5)]));
+    assert!(rms(&punched) > 1.3 * rms(&dry) && density(&punched) > density(&dry));
+    let thumped = flat_shape(&[(Param::Thump, 1.0)]);
+    assert!(thumped.len() >= 16_800);
+    let (with, without) = (below(&thumped, 150.0), below(&dry, 150.0));
+    assert!(with > 2.0 * without);
+}
+
+#[test]
+fn bass_shelf_is_second_order_at_200_hz() {
+    let gain = |hz: f32| {
+        let mut shelf = LowShelf::new(-5.0);
+        let x: Vec<f32> =
+            (0..48_000).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin()).collect();
+        let y: Vec<f32> = x.iter().map(|&x| shelf.process(x)).collect();
+        20.0 * (rms(&y[24_000..]) / rms(&x[24_000..])).log10()
+    };
+    assert!(gain(80.0) < -4.0, "{}", gain(80.0));
+    assert!(gain(4_000.0).abs() < 0.1, "{}", gain(4_000.0));
+    let mut shelf = LowShelf::new(-5.0);
+    assert!(shelf.process(f32::NAN).is_finite() && shelf.process(0.5).is_finite());
+}
+
+#[test]
+fn soft_clip_is_linear_then_bounded() {
+    for frame in [[0.0, 0.0], [0.7, -0.3], [-0.69, 0.5]] {
+        assert_eq!(soft_clip(frame), frame);
+    }
+    let [l, r] = soft_clip([50.0, -25.0]);
+    assert!(l <= 1.0 && l > 0.9 && (l + 2.0 * r).abs() < 1e-6);
+    assert_eq!(soft_clip([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+}
+
+#[test]
+fn close_shots_are_loud_and_distance_still_counts() {
+    let cfg = BgsConfig::default();
+    let rifle = WEAPONS.iter().find(|w| w.pack_key == "rifle_A").unwrap().weapon_hash;
+    for (key, weapon_hash) in [("pistol_A", PISTOL), ("rifle_A", rifle)] {
+        let renders = [2.0, 50.0, 200.0].map(|d| {
+            let mut engine = DspEngine::default();
+            let shot = ShotEvent { weapon_hash, mine: true, ..shot_at(Vec3::new(0.0, d, 0.0)) };
+            let pack = bank().pack(key).unwrap();
+            engine.trigger_shot(pack, &cfg, &shot, &Listener::default(), &outdoor());
+            render(&mut engine, 4.0)
+        });
+        let peaks = renders
+            .each_ref()
+            .map(|r| r.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs())));
+        let levels = renders.each_ref().map(|r| 10.0 * energy(r).log10());
+        let tail = [(0.3, 0.8), (0.8, 1.6), (1.6, 2.4)].map(|(from, to): (f32, f32)| {
+            let range = (from * 48_000.0) as usize..(to * 48_000.0) as usize;
+            energy(&renders[0][range.clone()]) / range.len() as f64
+        });
+        println!("{key}: peaks {peaks:?} dB {levels:?} tail {tail:?}");
+        // Volume precedes the clipper; a 2 m transient still reaches into the knee (about 0.994).
+        assert!((0.40..1.0).contains(&peaks[0]), "{key} {peaks:?}");
+        assert!(levels[0] > levels[1] + 3.0 && levels[1] > levels[2] + 3.0, "{key} {levels:?}");
+        assert!(tail[0] > tail[1] && tail[1] > tail[2] && tail[0] > 1e-6, "{key} {tail:?}");
+    }
+}
+
+#[test]
+fn fibonacci_sphere_is_uniform_and_unit() {
+    for n in [MIN_RAYS, 64, MAX_RAYS] {
+        let dirs: Vec<Vec3> = (0..n).map(|i| fibonacci_dir(i, n)).collect();
+        assert!(dirs.iter().all(|d| (d.length() - 1.0).abs() < 1e-5));
+        let mean = dirs.iter().fold(Vec3::default(), |a, &d| a + d).scale(1.0 / n as f32);
+        assert!(mean.length() < 0.08, "{n}: {mean:?}");
+        for octant in 0..8 {
+            let count = dirs
+                .iter()
+                .filter(|d| [d.x, d.y, d.z].iter().enumerate().all(|(a, &v)| (v > 0.0) == (octant >> a & 1 == 1)))
+                .count();
+            assert!(count.abs_diff(n as usize / 8) <= 3, "{n} octant {octant}: {count}");
+        }
+    }
+}
+
+#[test]
+fn materials_and_air_bands() {
+    assert_eq!(MATERIALS[0], [0.04, 0.05, 0.07, 0.11, 0.35]);
+    assert_eq!(MATERIALS[7], [0.15, 0.35, 0.55, 0.70, 0.85]);
+    assert_eq!(AIR_COEFF, [-0.0001, -0.0006, -0.003, -0.014]);
+    assert_eq!(joaat("adder"), 0xB779_A091);
+    for (name, index) in [("BRICK", 1), ("glass_opaque", 4), ("grass", 7), ("tarmac", 6), ("nope", 0)] {
+        assert_eq!(material_index(joaat(name)), index, "{name}");
+    }
+    // Band damping shows in the histogram: highs die first.
+    let bands = solve(&room(5.0), 0)
+        .decay_bins
+        .iter()
+        .fold([0.0; 4], |a: [f32; 4], b| std::array::from_fn(|i| a[i] + b[i]));
+    assert!(bands.windows(2).all(|w| w[0] > w[1]), "{bands:?}");
+}
+
+#[test]
+fn outdoor_room_and_alley_differ() {
+    let (open, small, narrow) = (solve(&street(), 0), solve(&room(4.0), 0), solve(&alley(), 0));
+    assert_eq!(small.openness, 0.0);
+    assert!(narrow.openness > 0.05 && narrow.openness < open.openness, "{}", narrow.openness);
+    assert!((0.4..=0.65).contains(&open.openness), "{}", open.openness);
+    assert!(small.indoor && !open.indoor && !narrow.indoor);
+    assert_eq!(small.horizon, [0.0; 4]);
+    assert!(open.horizon[0] > narrow.horizon[0] && narrow.horizon[0] > 0.0);
+    assert!(open.mirrors.is_empty());
+    assert_eq!(narrow.mirrors.len(), 2, "one mirror per facade");
+    assert_eq!(small.mirrors.len(), 4);
+    assert!(narrow.mirrors.iter().all(|m| m.material == 1 && m.bounce == 1 && m.dist_m >= 6.0));
+    for env in [&open, &narrow] {
+        assert!((env.ground_hit_m.unwrap() - 1.5).abs() < 1e-3);
+    }
+    assert!(small.rt60_s > narrow.rt60_s && narrow.rt60_s > open.rt60_s, "{} {} {}", small.rt60_s, narrow.rt60_s, open.rt60_s);
+    assert!((0.08..=4.0).contains(&small.rt60_s) && small.rt60_s > 1.0);
+    assert_eq!(small.decay_bins.len(), DECAY_BINS);
+    let nothing = outdoor();
+    assert_eq!((nothing.openness, nothing.rt60_s, nothing.mirrors.len()), (1.0, 0.08, 0));
+}
+
+
+#[test]
+fn player_shots_probe_once_per_cell_and_ttl() {
+    let mut core = Core { assets: AssetBank::load(Path::new(SOUNDS), "default").ok(), ..Core::default() };
+    let mut probe = Counting(0);
+    let shot = ShotEvent { mine: true, ..shot_at(Vec3::new(0.5, 0.5, 0.5)) };
+    let mut budget = MAX_SYNC_MISSES_PER_TICK;
+    for now in [0.0, 0.5, 1.0, 2.0] {
+        core.on_shot_budgeted(&shot, &Listener::default(), 0, now, &mut probe, &mut budget);
+    }
+    assert_eq!((probe.0, core.cache.misses), (1, 1), "hits cost nothing");
+    assert_eq!(budget, MAX_SYNC_MISSES_PER_TICK - 49);
+    core.on_shot(&shot, &Listener::default(), 0, 2.5, &mut probe);
+    assert_eq!(probe.0, 2, "expired");
+}
+
+#[test]
+fn distance_helpers_are_exact() {
+    assert_eq!(delay_samples(0.0), 0);
+    assert_eq!(delay_samples(1.0), 140);
+    assert_eq!(delay_samples(343.0), 48_000);
+    assert_eq!(air_absorption_cutoff_hz(0.0, 1.0), 20_000.0);
+    assert!((air_absorption_cutoff_hz(42.0, 1.0) - 10_000.0).abs() < 0.01);
+    assert_eq!(air_absorption_cutoff_hz(5_000.0, 1.0), 250.0);
+    assert_eq!(distance_gain(5.0, 600.0), 1.0);
+    assert_eq!(distance_gain(600.0, 600.0), 0.0);
+    assert_eq!(adaptive_ray_count(300, 10.0), 96);
+    assert_eq!(adaptive_ray_count(64, 200.0), 32);
+}
+
+#[test]
+fn defaults_match_bgs() {
+    let cfg = BgsConfig::default();
+    for (param, value) in [
+        (Param::Volume, 0.35), (Param::BassDb, -5.0), (Param::Shot, 2.0), (Param::Thump, 0.0),
+        (Param::Punch, 0.5), (Param::Treble, 5.0), (Param::SuppressedVolume, 0.7),
+        (Param::SuppressedTreble, 12.0), (Param::Tail, 3.0), (Param::GroundEcho, 0.05),
+        (Param::MuffleEchoes, 2.0), (Param::DistantLength, 8.0), (Param::RaysPerShot, 48.0),
+    ] {
+        assert_eq!(cfg.get(param), value, "{param:?}");
+    }
+    for (param, value) in [(Param::Thump, 0.25), (Param::Treble, 3.0), (Param::Snap, 1.0)] {
+        assert_eq!(cfg.value_for(param, WeaponClass::Pistol, PISTOL), value);
+    }
+}
+
+fn pistol_shape(cfg: &BgsConfig, suppressed: bool) -> Vec<f32> {
+    let clip = &bank().pack("pistol_A").unwrap().shots[0];
+    let shot = ShotEvent { weapon_hash: PISTOL, suppressed, ..ShotEvent::default() };
+    DspEngine::default().shape(clip, cfg, WeaponClass::Pistol, &shot)
+}
+
+#[test]
+fn pistol_body_blooms_and_snaps() {
+    let cfg = BgsConfig::default();
+    let clip = &bank().pack("pistol_A").unwrap().shots[0];
+    let body = |x: &[f32]| rms(&x[480..4_320]);
+    let (raw, loud, quiet) =
+        (body(clip), body(&pistol_shape(&cfg, false)), body(&pistol_shape(&cfg, true)));
+    println!("pistol body rms: raw {raw} shaped {loud} suppressed {quiet}");
+    assert!(loud > 4.0 * raw && quiet < 0.6 * loud);
+    let mut no_snap = cfg.clone();
+    assert!(no_snap.apply("snap_pistol", "0"));
+    assert!(pistol_shape(&cfg, false).len() >= 24_000 && pistol_shape(&no_snap, false) != pistol_shape(&cfg, false));
+}
+
+#[test]
+fn hrtf_is_symmetric_and_shadows_the_far_ear() {
+    let centre = Hrtf::new(0.0, 0.0, 1.0);
+    assert_eq!((centre.itd, centre.gains[0]), (0, centre.gains[1]));
+    assert!(centre.gains[0].iter().all(|&g| (g - 1.0).abs() < 1e-6));
+    let (right, left) = (Hrtf::new(1.0, 0.0, 1.0), Hrtf::new(-1.0, 0.0, 1.0));
+    assert_eq!((right.itd, right.far, left.itd, left.far), (23, 0, 23, 1));
+    assert_eq!(right.gains[0], left.gains[1]);
+    let ratio = |band: usize| right.gains[0][band] / right.gains[1][band];
+    assert!(ratio(2) < ratio(1) && ratio(1) < ratio(0) && ratio(0) < 1.0);
+}
+
+#[test]
+fn velvet_scatter_is_diffuse_and_keeps_energy() {
+    let mut impulse = vec![0.0; 64];
+    impulse[0] = 1.0;
+    let out = velvet(&impulse, 0.0045, 0.4, 3);
+    let hits = out.iter().filter(|x| x.abs() > 1e-4).count();
+    assert!((10..=15).contains(&hits), "{hits}");
+    let total: f32 = out.iter().map(|x| x * x).sum();
+    assert!((0.6..=1.4).contains(&total), "{total}");
+    assert!(echo_cutoff_hz(200.0, 1, 2.0) < echo_cutoff_hz(10.0, 1, 2.0));
+}
+
+#[test]
+fn reverb_damps_highs_and_follows_the_space() {
+    let ir = |env: &EnvironmentProfile| IrKey::new(env, 1.0, 5.0, 20_000.0, 0.0, 0.0).unwrap().build();
+    let (small, narrow) = (solve(&room(4.0), 7), solve(&alley(), 0));
+    let (a, b) = (ir(&small), ir(&narrow));
+    assert!(a.len() > b.len(), "{} {}", a.len(), b.len());
+    // Share of energy above 4 kHz falls as the tail ages.
+    let high_share = |x: &[[f32; 2]]| {
+        let (mut p, mut q) = (OnePole::new(4_000.0), OnePole::new(4_000.0));
+        let (mut high, mut all) = (0.0, 0.0);
+        for f in x {
+            let v = f[0] - q.low(p.low(f[0]));
+            high += v * v;
+            all += f[0] * f[0];
+        }
+        high / all
+    };
+    let (early, late) = (high_share(&a[960..9_600]), high_share(&a[24_000..33_600]));
+    assert!(late < 0.6 * early, "{early} {late}");
+    assert!(IrKey::new(&outdoor(), 1.0, 5.0, 20_000.0, 0.0, 0.0).is_none());
+}
+
+#[test]
+fn limiter_engages_above_threshold_and_releases() {
+    let mut gain = 1.0;
+    assert_eq!(limit(&mut gain, 2.0), 1.0);
+    assert_eq!(limit(&mut gain, 4.8), 0.5);
+    let first = limit(&mut gain, 0.1);
+    assert!(first > 0.5 && first < 0.501);
+    (0..25_000).for_each(|_| {
+        limit(&mut gain, 0.1);
+    });
+    assert!(gain > 0.99);
+}
+
+#[test]
+fn every_pack_is_finite_under_hostile_inputs() {
+    let cfg = BgsConfig::default();
+    let env = solve(&room(3.0), 1);
+    for weapon in &WEAPONS {
+        let mut engine = DspEngine::default();
+        let pack = bank().pack(weapon.pack_key).unwrap();
+        for (suppressed, x) in [(false, 1.0), (true, 60.0), (false, f32::NAN), (true, f32::INFINITY)] {
+            let shot = ShotEvent { weapon_hash: weapon.weapon_hash, suppressed, ..shot_at(Vec3::new(x, 1.0, 0.0)) };
+            engine.trigger_shot(pack, &cfg, &shot, &Listener::default(), &env);
+        }
+        let out = render(&mut engine, 2.0);
+        assert!(out.iter().flatten().all(|x| x.is_finite() && x.abs() <= 1.0), "{}", weapon.display_name);
+        assert!(energy(&out) > 0.0);
+    }
+}
+
+#[test]
+fn triggering_stays_real_time() {
+    let cfg = BgsConfig::default();
+    let env = solve(&room(5.0), 7);
+    for key in ["smg_A", "sniper_A"] {
+        let weapon = WEAPONS.iter().find(|w| w.pack_key == key).unwrap().weapon_hash;
+        let mut engine = DspEngine::default();
+        let mut times: Vec<f64> = (0..15)
+            .map(|_| {
+                let shot = ShotEvent { weapon_hash: weapon, ..shot_at(Vec3::new(3.0, 8.0, 0.0)) };
+                let start = std::time::Instant::now();
+                engine.trigger_shot(bank().pack(key).unwrap(), &cfg, &shot, &Listener::default(), &env);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        let first = times[0];
+        times.sort_by(f64::total_cmp);
+        println!("{key}: first {first:.2} ms, median {:.2} ms", times[7]);
+        assert!(times[7] < 10.0, "{key} {times:?}");
+    }
+}
+
+const RENDERS: &str = "/var/home/mr.toucann/.gemini/antigravity/brain/f76825d6-bd87-4923-baef-7323f5f8ec35/scratch/bgs_renders";
+
+fn write_wav(path: &Path, frames: &[[f32; 2]]) {
+    let data = (frames.len() * 4) as u32;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16_u32.to_le_bytes());
+    // PCM, stereo.
+    out.extend([1_u16, 2].into_iter().flat_map(u16::to_le_bytes));
+    out.extend([48_000_u32, 192_000].into_iter().flat_map(u32::to_le_bytes));
+    out.extend([4_u16, 16].into_iter().flat_map(u16::to_le_bytes));
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    out.extend(frames.iter().flatten().flat_map(|&x| ((x.clamp(-1.0, 1.0) * 32_767.0).round() as i16).to_le_bytes()));
+    std::fs::write(path, out).unwrap();
+}
+
+/// Share of energy above 2 kHz (second-order Butterworth high-pass).
+fn hf_ratio(frames: &[[f32; 2]]) -> f64 {
+    let w = std::f64::consts::TAU * 2_000.0 / 48_000.0;
+    let (cos, alpha) = (w.cos(), w.sin() * std::f64::consts::FRAC_1_SQRT_2);
+    let (b0, a0, a1, a2) = ((1.0 + cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha);
+    let mut high = 0.0;
+    for c in 0..2 {
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+        for f in frames {
+            let x = f64::from(f[c]);
+            let y = (b0 * (x - 2.0 * x1 + x2) - a1 * y1 - a2 * y2) / a0;
+            (x2, x1, y2, y1) = (x1, x, y1, y);
+            high += y * y;
+        }
+    }
+    high / energy(frames)
+}
+
+#[test]
+#[ignore = "writes WAVs and times the release build"]
+fn offline_acoustic_audit() {
+    let assets = AssetBank::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/sounds")), "default").unwrap();
+    let cfg = BgsConfig::default();
+    let indoor = solve(&room(5.0), 7);
+    let open = outdoor();
+    let out_dir = Path::new(RENDERS);
+    std::fs::create_dir_all(out_dir).unwrap();
+    let hash = |key: &str| WEAPONS.iter().find(|w| w.pack_key == key).unwrap().weapon_hash;
+
+    // Windows are relative to the direct arrival and cut off at the end of the 1.5 s render.
+    println!("{:<22}{:>6}{:>8}{:>8}{:>8}{:>8}{:>7}{:>7}", "name", "peak", "0_10", "10_90", "90_400", "400_1k2", "hf", "clip%");
+    for (name, key, env, dist, suppressed) in [
+        ("pistol_outdoor_5m", "pistol_A", &open, 5.0, false),
+        ("pistol_indoor_5m", "pistol_A", &indoor, 5.0, false),
+        ("pistol_outdoor_30m", "pistol_A", &open, 30.0, false),
+        ("pistol_outdoor_150m", "pistol_A", &open, 150.0, false),
+        ("rifle_outdoor_5m", "rifle_A", &open, 5.0, false),
+        ("shotgun_outdoor_5m", "shotgun_A", &open, 5.0, false),
+        ("pistol_suppressed_5m", "pistol_A", &open, 5.0, true),
+    ] {
+        let shot = ShotEvent { weapon_hash: hash(key), suppressed, ..shot_at(Vec3::new(0.0, dist, 0.0)) };
+        let mut engine = DspEngine::default();
+        engine.trigger_shot(assets.pack(key).unwrap(), &cfg, &shot, &Listener::default(), env);
+        let out = render(&mut engine, 1.5);
+        write_wav(&out_dir.join(format!("{name}.wav")), &out);
+        let start = delay_samples(dist);
+        let rms = |from_ms: usize, to_ms: usize| {
+            let at = |ms: usize| (start + ms * 48).min(out.len());
+            let window = &out[at(from_ms)..at(to_ms)];
+            (energy(window) / (2 * window.len()).max(1) as f64).sqrt()
+        };
+        let peaks = out.iter().map(|f| f[0].abs().max(f[1].abs()));
+        let peak = peaks.clone().fold(0.0_f32, f32::max);
+        let clip = 100.0 * peaks.filter(|&x| x > 0.7).count() as f64 / out.len() as f64;
+        println!(
+            "{name:<22}{peak:>6.3}{:>8.4}{:>8.4}{:>8.4}{:>8.4}{:>7.3}{clip:>7.3}",
+            rms(0, 10), rms(10, 90), rms(90, 400), rms(400, 1_200), hf_ratio(&out),
+        );
+    }
+
+    // Indoors, so the reverb IR is built on the first shot and cached afterwards.
+    let mut medians = Vec::new();
+    for (key, place, env) in [
+        ("pistol_A", "indoor", &indoor),
+        ("rifle_A", "indoor", &indoor),
+        ("pistol_A", "outdoor", &open),
+        ("rifle_A", "outdoor", &open),
+    ] {
+        let pack = assets.pack(key).unwrap();
+        let shot = ShotEvent { weapon_hash: hash(key), mine: true, ..shot_at(Vec3::new(0.0, 5.0, 0.0)) };
+        let mut engine = DspEngine::default();
+        let mut time = || {
+            let start = std::time::Instant::now();
+            engine.trigger_shot(pack, &cfg, &shot, &Listener::default(), env);
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            // 100 ms between rounds, outside the timed region.
+            render(&mut engine, 0.1);
+            us
+        };
+        let cold = time();
+        let mut burst: Vec<f64> = (0..20).map(|_| time()).collect();
+        burst.sort_by(f64::total_cmp);
+        let median = (burst[9] + burst[10]) / 2.0;
+        println!("{key} {place}: cold {cold:.0} us, burst median {median:.0} us, max {:.0} us", burst[19]);
+        medians.push(median);
+    }
+    assert!(medians.iter().all(|&m| m < 2_000.0), "burst medians (us) {medians:?}");
+}

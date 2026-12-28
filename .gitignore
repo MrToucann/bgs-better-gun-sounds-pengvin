@@ -1,0 +1,4 @@
+target/
+sounds/
+dist/
+*.so

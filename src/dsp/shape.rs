@@ -1,0 +1,236 @@
+//! BGS dry-shot synthesis (spec sections 1 and 2).
+
+use std::f64::consts::TAU;
+use std::sync::LazyLock;
+
+use super::filters::{FS, Lp2, Rng, db, high_shelf, lp_a, peaking, smoothstep};
+use crate::weapons::WeaponClass;
+
+pub(crate) struct BodyParams {
+    tau_body: f32,
+    tau_tail: f32,
+    body_noise: f32,
+    mix: f32,
+    pub cat_tail_scale: f32,
+    sup_tau: f32,
+    sup_extra: f32,
+    eq_low: f32,
+    eq_hi: f32,
+    snap: f32,
+}
+
+#[rustfmt::skip]
+pub(crate) fn body_params(class: WeaponClass) -> BodyParams {
+    let v: [f32; 10] = match class {
+        WeaponClass::Pistol   => [0.045, 0.004, 0.80, 0.80, 0.75, 0.042, 1.00, 5.0, -4.0, 1.0],
+        WeaponClass::Revolver => [0.060, 0.006, 1.00, 1.10, 1.10, 0.048, 1.00, 4.0,  0.0, 0.0],
+        WeaponClass::Smg      => [0.040, 0.004, 0.75, 0.80, 0.70, 0.045, 1.00, 3.0, -2.0, 0.0],
+        WeaponClass::Shotgun  => [0.090, 0.009, 1.00, 1.40, 2.00, 0.070, 1.15, 0.0,  0.0, 0.0],
+        WeaponClass::Rifle    => [0.065, 0.006, 1.00, 1.00, 1.00, 0.058, 1.10, 0.0,  0.0, 0.0],
+        WeaponClass::Sniper   => [0.090, 0.010, 1.10, 1.30, 4.50, 0.075, 1.20, 0.0,  0.0, 0.0],
+        WeaponClass::Lmg      => [0.070, 0.007, 1.00, 1.15, 1.20, 0.060, 1.10, 0.0,  0.0, 0.0],
+    };
+    let [tau_body, tau_tail, body_noise, mix, cat_tail_scale, sup_tau, sup_extra, eq_low, eq_hi, snap] = v;
+    BodyParams { tau_body, tau_tail, body_noise, mix, cat_tail_scale, sup_tau, sup_extra, eq_low, eq_hi, snap }
+}
+
+/// Settings already resolved for one weapon.
+pub(crate) struct Shaping {
+    pub suppressed: bool,
+    pub dry_gain: f32,
+    pub thump: f32,
+    pub punch: f32,
+    pub snap: f32,
+    pub treble_db: f32,
+    pub gas: f32,
+    pub body: f32,
+    pub warmth: f32,
+}
+
+/// 4-point Catmull-Rom read of `clip` at a fractional position.
+fn cubic(clip: &[f32], pos: f32) -> f32 {
+    let i = pos as usize;
+    let t = pos - i as f32;
+    let at = |k: usize| clip.get(k).copied().unwrap_or(0.0);
+    let (p0, p1, p2, p3) = (at(i.saturating_sub(1)), at(i), at(i + 1), at(i + 2));
+    p1 + 0.5
+        * t
+        * (p2 - p0
+            + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+}
+
+/// Grows `out` to `seconds` and returns that prefix.
+fn span(out: &mut Vec<f32>, seconds: f32) -> &mut [f32] {
+    let n = (seconds * FS) as usize;
+    if out.len() < n {
+        out.resize(n, 0.0);
+    }
+    &mut out[..n]
+}
+
+/// Per-sample decay factor of an f64 exponential envelope.
+fn step(tau: f32) -> f64 {
+    (-1.0 / (f64::from(FS) * f64::from(tau))).exp()
+}
+
+/// Sweeping body noise (`0x180010620`).
+fn body_noise(out: &mut Vec<f32>, p: &BodyParams, gain: f32, rng: &mut Rng) {
+    let (d_fast, d_body, d_tail) = (step(p.tau_body * 0.85), step(p.tau_body), step(p.tau_tail));
+    let (mut e_fast, mut e_body, mut e_tail) = (1.0_f64, 1.0_f64, 1.0_f64);
+    let hp_a = lp_a(130.0);
+    let (mut lo, mut hp, mut rumble) = (Lp2::default(), Lp2::default(), Lp2::default());
+    let (mut res, mut a_bp, mut a_tail) = (0.0, 0.0, 0.0);
+    for (i, x) in span(out, p.tau_body * 9.0).iter_mut().enumerate() {
+        let t = i as f32 / FS;
+        if i % 32 == 0 {
+            let fc = 260.0 + 2600.0 * (-t / (p.tau_body * 0.45)).exp();
+            (res, a_bp) = ((6000.0 / fc).sqrt(), lp_a(fc));
+            // The 6000 constant is read as samples: a 230 -> 70 Hz sweep.
+            a_tail = lp_a(70.0 + 160.0 * (-(i as f32) / 6000.0).exp());
+        }
+        let n = rng.noise();
+        let bp_in = lo.run(n, a_bp) * res;
+        let bp = bp_in - hp.run(bp_in, hp_a);
+        let tail_n = rumble.run(n, a_tail) * 7.0;
+        let body = (p.mix * 0.55 * tail_n * e_body as f32 + bp * 1.7 * e_fast as f32)
+            * smoothstep(t / 0.002);
+        let click = (1.0 - t / p.tau_tail).max(0.0) * e_tail as f32 * smoothstep(t / 0.0004);
+        *x += (body + click * p.mix * 0.5) * gain;
+        (e_fast, e_body, e_tail) = (e_fast * d_fast, e_body * d_body, e_tail * d_tail);
+    }
+}
+
+/// `(sine, envelope, fade-in)` of the thump. Only its level differs between shots.
+static THUMP: LazyLock<Vec<[f32; 3]>> = LazyLock::new(|| {
+    let (d_freq, d_amp) = (step(0.035_714_287), step(1.0 / 16.0));
+    let (mut e_freq, mut e_amp, mut phase) = (1.0_f64, 1.0_f64, 0.0_f64);
+    (0..(0.35 * FS) as usize)
+        .map(|i| {
+            phase += TAU * (48.0 + 70.0 * e_freq) / f64::from(FS);
+            let wave = [phase.sin() as f32, e_amp as f32, smoothstep(i as f32 / FS / 0.003)];
+            (e_freq, e_amp) = (e_freq * d_freq, e_amp * d_amp);
+            wave
+        })
+        .collect()
+});
+
+fn thump(out: &mut Vec<f32>, amount: f32) {
+    for (x, &[sine, env, fade]) in span(out, 0.35).iter_mut().zip(THUMP.iter()) {
+        *x += sine * amount * 1.2 * env * fade;
+    }
+}
+
+/// Dual-band crack/snap transient (`0x180011a40`).
+fn snap_transient(out: &mut Vec<f32>, amount: f32, rng: &mut Rng) {
+    let (m1, m2, m3) = (step(0.0045), step(0.020), step(0.090));
+    let (mut e1, mut e2, mut e3) = (1.0_f64, 1.0_f64, 1.0_f64);
+    let (a9k, a1500, a350) = (lp_a(9000.0), lp_a(1500.0), lp_a(350.0));
+    let [mut c1, mut c2, mut s1, mut s2] = [Lp2::default(); 4];
+    let mut a_dyn = 0.0;
+    for (i, x) in span(out, 0.5).iter_mut().enumerate() {
+        let t = i as f32 / FS;
+        if i % 32 == 0 {
+            a_dyn = lp_a(900.0 + 6500.0 * (-t / 0.024).exp());
+        }
+        let hi = c1.run(rng.noise(), a9k);
+        let crack = hi - c2.run(hi, a1500);
+        let mid = s1.run(rng.noise(), a_dyn);
+        let snap = mid - s2.run(mid, a350);
+        let atk = (t / 0.0002).min(1.0);
+        let gate = smoothstep((t - 0.002) / 0.010);
+        let fade = 1.0 - smoothstep((t - 0.35) / 0.15);
+        *x += (crack * 2.8 * atk * e1 as f32
+            + snap * gate * fade * (0.45 * e2 as f32 + 0.75 * e3 as f32))
+            * amount;
+        (e1, e2, e3) = (e1 * m1, e2 * m2, e3 * m3);
+    }
+}
+
+/// Suppressed gas/crack layer (`0x180011440`).
+fn gas(out: &mut Vec<f32>, p: &BodyParams, amount: f32, rng: &mut Rng) {
+    let tau = p.sup_tau * (0.92 + 0.16 * rng.unit());
+    let amp = amount * (0.9 + 0.2 * rng.unit()) * 1.15;
+    let (m1, m2) = (step(0.45 * tau), step(1.25 * tau));
+    let (mut e1, mut e2) = (1.0_f64, 1.0_f64);
+    let [mut top, mut floor, mut wobble, mut soft] = [Lp2::default(); 4];
+    let (a700, a70, a2500) = (lp_a(700.0), lp_a(70.0), lp_a(2500.0));
+    let mut a_dyn = 0.0;
+    for (i, x) in span(out, tau * 8.0).iter_mut().enumerate() {
+        let t = i as f32 / FS;
+        if i % 32 == 0 {
+            a_dyn = lp_a(2600.0 + 8500.0 * (-t / (tau * 1.1)).exp());
+        }
+        let low = top.run(rng.noise(), a_dyn);
+        let hp = low - floor.run(low, a700);
+        let flutter = (1.0 + 5.0 * wobble.run(rng.noise(), a70)).max(0.2);
+        let shaped = hp - 0.55 * (hp - soft.run(hp, a2500));
+        *x += shaped * amp * flutter * smoothstep(t / 0.0035) * (0.8 * e1 as f32 + 0.5 * e2 as f32);
+        (e1, e2) = (e1 * m1, e2 * m2);
+    }
+}
+
+/// 420 Hz warmth (`0x180037130`); `mix` is clamped to `0..=1` as in the original.
+fn warmth(buf: &mut [f32], mix: f32) {
+    let (mut lp, a, mix) = (Lp2::default(), lp_a(420.0), mix.min(1.0));
+    for x in buf {
+        let low = lp.run(*x, a);
+        *x += (low * 1.3 - *x) * mix;
+    }
+}
+
+/// The whole dry chain on one `levels.txt`-scaled clip.
+pub(crate) fn dry_shot(clip: &[f32], class: WeaponClass, s: &Shaping, rng: &mut Rng) -> Vec<f32> {
+    let p = body_params(class);
+    let unsup = if s.suppressed { 0.0 } else { 1.0 };
+    let sup = 1.0 - unsup;
+
+    // Jitter: +-0.75 dB and +-1.5% pitch, with the 6..90 ms body bloom.
+    let gain = db((rng.unit() - 0.5) * 1.5) * s.dry_gain;
+    let rate = (rng.unit() - 0.5) * 0.03 + 1.0;
+    let mut out: Vec<f32> = (0..(clip.len() as f32 / rate) as usize)
+        .map(|i| {
+            let pos = i as f32 * rate;
+            let t_ms = pos / 48.0;
+            let rise = smoothstep((t_ms - 6.0) / 39.0);
+            let fall = smoothstep((t_ms - 65.0) / 25.0);
+            cubic(clip, pos) * gain * (1.0 + unsup * 3.5 * rise * (1.0 - fall))
+        })
+        .collect();
+
+    let noise_gain = (rng.unit() * 0.2 + 0.9) * unsup * s.dry_gain * p.body_noise;
+    if noise_gain > 0.0 {
+        body_noise(&mut out, &p, noise_gain, rng);
+    }
+    if s.thump > 0.0 {
+        thump(&mut out, s.thump);
+    }
+    if s.punch > 0.0 {
+        let drive = 1.0 + 5.0 * s.punch;
+        let norm = (1.0 + 0.25 * s.punch) / drive.tanh();
+        out.iter_mut().for_each(|x| *x = (*x * drive).tanh() * norm);
+    }
+    let snap = unsup * s.snap * p.snap;
+    if snap > 0.0 {
+        let (mut lp, a) = (Lp2::default(), lp_a(700.0));
+        let (cut, trim) = (1.0 - db(-2.5 * snap), db(-3.0 * snap));
+        out.iter_mut().for_each(|x| *x = (*x - cut * lp.run(*x, a)) * trim);
+        snap_transient(&mut out, s.dry_gain.min(1.5) * snap, rng);
+    }
+    let eq = sup * s.body;
+    if eq > 0.0 && (p.eq_low != 0.0 || p.eq_hi != 0.0) {
+        peaking(&mut out, 280.0, 1.6, p.eq_low * eq);
+        peaking(&mut out, 2300.0, 1.8, p.eq_hi * eq);
+    }
+    let amount = sup * s.gas * s.dry_gain * p.sup_extra;
+    if amount > 0.0 {
+        gas(&mut out, &p, amount, rng);
+    }
+    high_shelf(&mut out, 2500.0, s.treble_db.min(12.0));
+    if s.treble_db > 12.0 {
+        high_shelf(&mut out, 5500.0, s.treble_db - 12.0);
+    }
+    if s.warmth > 0.0 {
+        warmth(&mut out, s.warmth);
+    }
+    out
+}
